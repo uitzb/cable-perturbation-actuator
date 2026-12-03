@@ -94,22 +94,38 @@ class TTLController(Controller):
         self._force_control_mode = None  # "cam_angle" or "torque"
         self._torque_mode_start_time = None  # Time when torque mode was entered
        
-        self._torque_ramp_duration = 3  # Default ramp duration in seconds
+        self._default_torque_ramp_duration = 3  # Ramp duration (s) for trials with no duration set (test mode, control trials)
+        self._torque_ramp_duration = self._default_torque_ramp_duration  # Active ramp duration, updated per trial
         self.negative_displacement_threshold = -500  # Threshold for excessive negative displacement
         self.positive_displacement_threshold = 1800  # Threshold for excessive positive displacement
         self.force_control_mode_threshold = 5  # Force threshold in Newtons to switch between cam angle and torque control
         # Track the setpoint mode before TTL trigger for proper restoration
         self._pre_ttl_setpoint_type = SetpointType.CAM_ANGLE  # Default to cam angle mode
         
-        self.training_force_levels = [0.02, 0.04, 0.06, 0.08, 0.10]  # As % of bodyweight
-        self.real_trial_force_levels = [0.02, 0.04, 0.06, 0.07]  # As % of bodyweight
+        # Force levels as (fraction of bodyweight, torque ramp duration in seconds).
+        # Each entry gets `trials_per_level` trials. To run the same force at two
+        # durations, list it twice, e.g. (0.04, 3) and (0.04, 0.15).
+        self.training_force_levels = [
+            (0.02, 3),
+            (0.04, 3),
+            (0.06, 3),
+            (0.08, 3),
+            (0.10, 3),
+        ]
+        self.real_trial_force_levels = [
+            (0.02, 3),
+            (0.04, 3),
+            (0.06, 3),
+            (0.07, 0.15),
+        ]
+        self.pulse_duration_map = {}  # pulse count -> ramp duration (s); missing pulses use _torque_ramp_duration
 
         # Pulse count to force mapping - protocol-based or test mode
         if protocol_type is not None:
             if bodyweight_kg is None:
                 raise ValueError("bodyweight_kg must be provided when protocol_type is specified")
             
-            self.pulse_force_map, self.force_map_file = self._generate_protocol(
+            self.pulse_force_map, self.pulse_duration_map, self.force_map_file = self._generate_protocol(
                 protocol_type=protocol_type,
                 bodyweight_kg=bodyweight_kg,
                 save_dir="force_maps",
@@ -140,7 +156,7 @@ class TTLController(Controller):
             self.force_map_file = None
 
     def _generate_protocol(self, protocol_type: str, bodyweight_kg: float, 
-                          save_dir: str, seed: int = None) -> tuple[dict, str]:
+                          save_dir: str, seed: int = None) -> tuple[dict, dict, str]:
         """
         Generate force protocol based on protocol type.
         
@@ -159,13 +175,15 @@ class TTLController(Controller):
         --------
         force_map : dict
             Mapping from pulse count (trial number) to force value in Newtons
+        duration_map : dict
+            Mapping from pulse count (trial number) to torque ramp duration in seconds
         filepath : str
             Path to the saved JSON file
         """
         if protocol_type == 'training':
-            force_map, metadata = self._generate_training_protocol(bodyweight_kg)
+            force_map, duration_map, metadata = self._generate_training_protocol(bodyweight_kg)
         elif protocol_type == 'real_trial':
-            force_map, metadata = self._generate_real_trial_protocol(bodyweight_kg, seed)
+            force_map, duration_map, metadata = self._generate_real_trial_protocol(bodyweight_kg, seed)
         else:
             raise ValueError(f"Invalid protocol_type: {protocol_type}. Must be 'training' or 'real_trial'")
         
@@ -176,16 +194,17 @@ class TTLController(Controller):
         
         save_data = {
             "metadata": metadata,
-            "force_map": force_map
+            "force_map": force_map,
+            "duration_map": duration_map
         }
-        
+
         with open(filepath, 'w') as f:
             json.dump(save_data, f, indent=2)
-        
+
         print(f"Generated {protocol_type} protocol: {len(force_map)} trials")
         print(f"Saved to: {filepath}")
-        
-        return force_map, filepath
+
+        return force_map, duration_map, filepath
     
     def _generate_training_protocol(self, bodyweight_kg: float) -> tuple[dict, dict]:
         """
@@ -211,23 +230,26 @@ class TTLController(Controller):
         # Convert bodyweight to Newtons (9.81 m/s^2)
         bodyweight_N = bodyweight_kg * 9.81
         
-        # Force levels as percentages of bodyweight
-        force_percentages = self.training_force_levels
+        # Force levels as (fraction of bodyweight, ramp duration)
+        force_percentages = [pct for pct, _ in self.training_force_levels]
+        durations = [dur for _, dur in self.training_force_levels]
         force_levels = [bodyweight_N * pct for pct in force_percentages]
-        
-        # Build the force sequence
-        force_sequence = []
-        
-        # 15 control trials (0 force)
-        force_sequence.extend([0] * 15)
-        
-        # 5 trials each at each force level (in increasing order)
-        for force in force_levels:
-            force_sequence.extend([force] * 5)
-        
-        # Create pulse count to force mapping
-        force_map = {i+1: float(force) for i, force in enumerate(force_sequence)}
-        
+
+        # Build the (force, duration) sequence
+        trial_sequence = []
+
+        # 15 control trials (0 force, default duration)
+        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * 15)
+
+        # 5 trials each at each force level (in listed order)
+        for force, dur in zip(force_levels, durations):
+            trial_sequence.extend([(force, dur)] * 5)
+        force_sequence = [f for f, _ in trial_sequence]
+
+        # Create pulse count to force / duration mappings
+        force_map = {i+1: float(f) for i, (f, _) in enumerate(trial_sequence)}
+        duration_map = {i+1: float(d) for i, (_, d) in enumerate(trial_sequence)}
+
         # Create metadata
         metadata = {
             "protocol_type": "training",
@@ -235,15 +257,16 @@ class TTLController(Controller):
             "bodyweight_N": bodyweight_N,
             "force_percentages": force_percentages,
             "force_levels_N": [float(f) for f in force_levels],
+            "ramp_durations_s": [float(d) for d in durations],
             "num_control_trials": 15,
             "trials_per_level": 5,
             "total_trials": len(force_sequence),
             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
             "datetime": datetime.now().isoformat()
         }
-        
-        return force_map, metadata
-    
+
+        return force_map, duration_map, metadata
+
     def _generate_real_trial_protocol(self, bodyweight_kg: float, seed: int = None) -> tuple[dict, dict]:
         """
         Generate real trial protocol force map.
@@ -274,29 +297,32 @@ class TTLController(Controller):
         # Convert bodyweight to Newtons (9.81 m/s^2)
         bodyweight_N = bodyweight_kg * 9.81
         
-        # Force levels as percentages of bodyweight
-        force_percentages = self.real_trial_force_levels
+        # Force levels as (fraction of bodyweight, ramp duration)
+        force_percentages = [pct for pct, _ in self.real_trial_force_levels]
+        durations = [dur for _, dur in self.real_trial_force_levels]
         force_levels = [bodyweight_N * pct for pct in force_percentages]
-        
-        # Build the force sequence
-        force_sequence = []
-        
-        # 25 control trials (0 force)
-        force_sequence.extend([0] * 25)
-        
-        # 25 randomized perturbation trials (5 of each level)
+
+        # Build the (force, duration) sequence
+        trial_sequence = []
+
+        # 25 control trials (0 force, default duration)
+        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * 25)
+
+        # Randomized perturbation trials (5 of each level)
         perturbation_trials = []
-        for force in force_levels:
-            perturbation_trials.extend([force] * 5)
-        
-        # Randomize the perturbation trials
-        force_sequence.extend(perturbation_trials)
-        np.random.shuffle(force_sequence)
-        
-        
-        # Create pulse count to force mapping
-        force_map = {i+1: float(force) for i, force in enumerate(force_sequence)}
-        
+        for force, dur in zip(force_levels, durations):
+            perturbation_trials.extend([(force, dur)] * 5)
+
+        # Randomize all trials (shuffle indices so force and duration stay paired)
+        trial_sequence.extend(perturbation_trials)
+        order = np.random.permutation(len(trial_sequence))
+        trial_sequence = [trial_sequence[i] for i in order]
+        force_sequence = [f for f, _ in trial_sequence]
+
+        # Create pulse count to force / duration mappings
+        force_map = {i+1: float(f) for i, (f, _) in enumerate(trial_sequence)}
+        duration_map = {i+1: float(d) for i, (_, d) in enumerate(trial_sequence)}
+
         # Create metadata
         metadata = {
             "protocol_type": "real_trial",
@@ -304,8 +330,9 @@ class TTLController(Controller):
             "bodyweight_N": bodyweight_N,
             "force_percentages": force_percentages,
             "force_levels_N": [float(f) for f in force_levels],
+            "ramp_durations_s": [float(d) for d in durations],
             "num_control_trials": 25,
-            "num_perturbation_trials": 25,
+            "num_perturbation_trials": len(perturbation_trials),
             "trials_per_level": 5,
             "total_trials": len(force_sequence),
             "seed": seed,
@@ -313,9 +340,9 @@ class TTLController(Controller):
             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
             "datetime": datetime.now().isoformat()
         }
-        
-        return force_map, metadata
-    
+
+        return force_map, duration_map, metadata
+
     def _generate_randomized_force_map(self, min_force: float, max_force: float, 
                                        num_trials: int, save_dir: str, seed: int = None) -> tuple[dict, str]:
         """
@@ -402,7 +429,8 @@ class TTLController(Controller):
                     await self.actuator.command_cam_angle(self.angle_setpoint_value, error_filter=self.cam_control_filter)
 
                 elif self.setpoint_type == SetpointType.CABLE_FORCE:
-                    force_curve_is_finished = await self.force_control()
+                    ramp_duration = self.pulse_duration_map.get(pulse_count, self._default_torque_ramp_duration)
+                    force_curve_is_finished = await self.force_control(ramp_duration=ramp_duration)
                     if force_curve_is_finished:
                         self.setpoint_type = self._pre_ttl_setpoint_type
                         self.actuator.data.ttl_triggered = False
