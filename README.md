@@ -86,47 +86,62 @@ python main_loop.py
 ### With Experimental Protocol
 ```powershell
 # Training protocol for 70kg participant
-python main_loop.py --protocol training --bodyweight 70
+python main_loop.py --protocol training --bodyweight_kg 70
 
 # Training protocol for 154lb participant
-python main_loop.py --protocol training --bodyweight-lbs 154
+python main_loop.py --protocol training --bodyweight_lbs 154
 
 # Real trial protocol for 65kg participant
-python main_loop.py --protocol real_trial --bodyweight 65
+python main_loop.py --protocol real_trial --bodyweight_kg 65
 
 # Real trial with reproducible randomization (seed)
-python main_loop.py --protocol real_trial --bodyweight 65 --seed 42
+python main_loop.py --protocol real_trial --bodyweight_kg 65 --seed 42
 
 # With custom data file name
-python main_loop.py --protocol training --bodyweight 70 --datafile participant01
+python main_loop.py --protocol training --bodyweight_kg 70 --datafile participant01
 ```
 
 ### Command-Line Arguments
-- `--protocol {training,real_trial}` - Protocol type for force perturbations
-- `--bodyweight WEIGHT` - Participant bodyweight in kg
-- `--bodyweight-lbs WEIGHT` - Participant bodyweight in lbs (alternative to --bodyweight)
+- `--protocol {training,real_trial,study}` - Protocol type for force perturbations
+- `--bodyweight_kg WEIGHT` - Participant bodyweight in kg
+- `--bodyweight_lbs WEIGHT` - Participant bodyweight in lbs (alternative to --bodyweight_kg)
 - `--seed SEED` - Random seed for real_trial protocol (optional)
+- `--block N` - Block to run for the study protocol (required for study)
+- `--protocol_file PATH` - Trial spreadsheet for the study protocol (optional; default `protocols/ObjectData.xml`)
 - `--datafile NAME` - Data file name (default: test0)
 
 ## Force Protocol Generation
 
-The system supports two experimental protocols for force perturbation sequences:
+The system supports three experimental protocols for force perturbation sequences.
+Force levels, durations and trial counts are set at the top of `TTLController.__init__`
+in `Controllers.py`. Each force level is a `(fraction of bodyweight, ramp duration in s)` pair.
 
 ### Protocol Types
 
-#### 1. Training Protocol (40 trials)
-- **15 trials**: Control (0 force)
-- **25 trials**: Incrementing perturbations in blocks of 5 trials each
-  - Trials 16-20: 2% of bodyweight
-  - Trials 21-25: 4% of bodyweight
-  - Trials 26-30: 6% of bodyweight
-  - Trials 31-35: 8% of bodyweight
-  - Trials 36-40: 10% of bodyweight
+#### 1. Training Protocol (33 trials with current settings)
+- **15 trials**: Control (0 force) — `training_control_trials`
+- **18 trials**: 3 trials at each level, in listed order — `training_trials_per_level`
+  - 1.5%, 2.5%, 3.5%, 4.5%, 5.5% of bodyweight at 3 s
+  - 5.5% of bodyweight at 0.15 s
 
-#### 2. Real Trial Protocol (50 trials)
-- **25 trials**: Control (0 force)
-- **25 trials**: Randomized perturbations (5 trials at each level, randomized order)
-  - 5 trials each at: 2%, 4%, 6%, 8%, 10% of bodyweight
+#### 2. Real Trial Protocol — random pilot (45 trials with current settings)
+- **25 trials**: Control (0 force) — `real_trial_control_trials`
+- **20 trials**: 5 trials at each level — `real_trial_trials_per_level`
+  - 2%, 4%, 6% of bodyweight at 3 s; 7% at 0.15 s
+- All trials shuffled together (use `--seed` to reproduce an order)
+
+#### 3. Study Protocol — trial spreadsheet, one block per run
+- Trial order comes from the shared trial spreadsheet (Excel XML), default `protocols/ObjectData.xml`
+- Blocks split at breaks (skipped Trial Numbers); run each block with `--block N` and restart between blocks
+- Condition labels map to force and duration in `study_condition_levels`:
+  - `CONTROL`: no perturbation
+  - `UP1`–`UP5`: 1.5%, 2.5%, 3.5%, 4.5%, 5.5% of bodyweight at 3 s
+  - `DOWN2`: 5.5% of bodyweight at 0.15 s
+- `MVC` rows are ignored; any other unknown label stops startup with an error
+
+```powershell
+python main_loop.py --protocol study --block 1 --bodyweight_kg 70
+```
 
 ### Generating Protocols
 
@@ -134,10 +149,10 @@ The system supports two experimental protocols for force perturbation sequences:
 Simply run main_loop.py with protocol arguments:
 ```powershell
 # Training protocol
-python main_loop.py --protocol training --bodyweight 70
+python main_loop.py --protocol training --bodyweight_kg 70
 
 # Real trial protocol
-python main_loop.py --protocol real_trial --bodyweight 65 --seed 42
+python main_loop.py --protocol real_trial --bodyweight_kg 65 --seed 42
 ```
 
 The protocol will be automatically generated and saved to `force_maps/` when the program starts.

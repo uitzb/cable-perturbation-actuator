@@ -109,8 +109,11 @@ class TTLController(Controller):
         self._pre_ttl_setpoint_type = SetpointType.CAM_ANGLE  # Default to cam angle mode
         
         # Force levels as (fraction of bodyweight, torque ramp duration in seconds).
-        # Each entry gets `trials_per_level` trials. To run the same force at two
+        # Each entry gets `*_trials_per_level` trials. To run the same force at two
         # durations, list it twice, e.g. (0.04, 3) and (0.04, 0.15).
+        # Training: control trials first, then each level in listed order.
+        self.training_control_trials = 15
+        self.training_trials_per_level = 3
         self.training_force_levels = [
             (0.015, 3),
             (0.025, 3),
@@ -119,6 +122,9 @@ class TTLController(Controller):
             (0.055, 3),
             (0.055, 0.15),
         ]
+        # Real trial (random pilot): control and perturbation trials shuffled together.
+        self.real_trial_control_trials = 25
+        self.real_trial_trials_per_level = 5
         self.real_trial_force_levels = [
             (0.02, 3),
             (0.04, 3),
@@ -240,15 +246,18 @@ class TTLController(Controller):
 
         return force_map, duration_map, filepath
     
-    def _generate_training_protocol(self, bodyweight_kg: float) -> tuple[dict, dict]:
+    def _generate_training_protocol(self, bodyweight_kg: float) -> tuple[dict, dict, dict]:
         """
         Generate training protocol force map.
         
-        Protocol:
-        - 15 trials: control (0 force)
-        - 5 trials each at: 2%, 4%, 6%, 8%, 10% of bodyweight (in increasing order)
-        Total: 40 trials
-        
+        Protocol (settings at the top of __init__):
+        - training_control_trials control trials (0 force), then
+        - training_trials_per_level trials at each entry of training_force_levels,
+          in listed order, each with its own ramp duration
+        Current settings: 15 control + 3 trials x 6 levels
+        (1.5%, 2.5%, 3.5%, 4.5%, 5.5% of bodyweight at 3 s, then 5.5% at 0.15 s)
+        = 33 trials
+
         Parameters:
         -----------
         bodyweight_kg : float
@@ -258,12 +267,14 @@ class TTLController(Controller):
         --------
         force_map : dict
             Mapping from pulse count to force value
+        duration_map : dict
+            Mapping from pulse count to ramp duration in seconds
         metadata : dict
             Protocol metadata
         """
         # Convert bodyweight to Newtons (9.81 m/s^2)
         bodyweight_N = bodyweight_kg * 9.81
-        
+
         # Force levels as (fraction of bodyweight, ramp duration)
         force_percentages = [pct for pct, _ in self.training_force_levels]
         durations = [dur for _, dur in self.training_force_levels]
@@ -272,12 +283,12 @@ class TTLController(Controller):
         # Build the (force, duration) sequence
         trial_sequence = []
 
-        # 15 control trials (0 force, default duration)
-        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * 15)
+        # Control trials (0 force, default duration)
+        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * self.training_control_trials)
 
-        # 5 trials each at each force level (in listed order)
+        # Trials at each force level (in listed order)
         for force, dur in zip(force_levels, durations):
-            trial_sequence.extend([(force, dur)] * 3)
+            trial_sequence.extend([(force, dur)] * self.training_trials_per_level)
         force_sequence = [f for f, _ in trial_sequence]
 
         # Create pulse count to force / duration mappings
@@ -292,8 +303,8 @@ class TTLController(Controller):
             "force_percentages": force_percentages,
             "force_levels_N": [float(f) for f in force_levels],
             "ramp_durations_s": [float(d) for d in durations],
-            "num_control_trials": 15,
-            "trials_per_level": 5,
+            "num_control_trials": self.training_control_trials,
+            "trials_per_level": self.training_trials_per_level,
             "total_trials": len(force_sequence),
             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
             "datetime": datetime.now().isoformat()
@@ -301,26 +312,31 @@ class TTLController(Controller):
 
         return force_map, duration_map, metadata
 
-    def _generate_real_trial_protocol(self, bodyweight_kg: float, seed: int = None) -> tuple[dict, dict]:
+    def _generate_real_trial_protocol(self, bodyweight_kg: float, seed: int = None) -> tuple[dict, dict, dict]:
         """
-        Generate real trial protocol force map.
-        
-        Protocol:
-        - 25 trials: control (0 force)
-        - 25 trials: randomized perturbations at 2%, 4%, 6%, 8%, 10% of bodyweight
-        Total: 50 trials
-        
+        Generate real trial (random pilot) protocol force map.
+
+        Protocol (settings at the top of __init__):
+        - real_trial_control_trials control trials (0 force), plus
+        - real_trial_trials_per_level trials at each entry of real_trial_force_levels,
+          each with its own ramp duration
+        - all trials shuffled together
+        Current settings: 25 control + 5 trials x 4 levels
+        (2%, 4%, 6% of bodyweight at 3 s, 7% at 0.15 s) = 45 trials
+
         Parameters:
         -----------
         bodyweight_kg : float
             Participant's body weight in kilograms
         seed : int, optional
             Random seed for reproducible randomization
-            
+
         Returns:
         --------
         force_map : dict
             Mapping from pulse count to force value
+        duration_map : dict
+            Mapping from pulse count to ramp duration in seconds
         metadata : dict
             Protocol metadata
         """
@@ -339,13 +355,13 @@ class TTLController(Controller):
         # Build the (force, duration) sequence
         trial_sequence = []
 
-        # 25 control trials (0 force, default duration)
-        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * 25)
+        # Control trials (0 force, default duration)
+        trial_sequence.extend([(0, self._default_torque_ramp_duration)] * self.real_trial_control_trials)
 
-        # Randomized perturbation trials (5 of each level)
+        # Perturbation trials at each level
         perturbation_trials = []
         for force, dur in zip(force_levels, durations):
-            perturbation_trials.extend([(force, dur)] * 5)
+            perturbation_trials.extend([(force, dur)] * self.real_trial_trials_per_level)
 
         # Randomize all trials (shuffle indices so force and duration stay paired)
         trial_sequence.extend(perturbation_trials)
@@ -365,9 +381,9 @@ class TTLController(Controller):
             "force_percentages": force_percentages,
             "force_levels_N": [float(f) for f in force_levels],
             "ramp_durations_s": [float(d) for d in durations],
-            "num_control_trials": 25,
+            "num_control_trials": self.real_trial_control_trials,
             "num_perturbation_trials": len(perturbation_trials),
-            "trials_per_level": 5,
+            "trials_per_level": self.real_trial_trials_per_level,
             "total_trials": len(force_sequence),
             "seed": seed,
             "randomization_order": [int(i+1) for i, f in enumerate(force_sequence) if f > 0],
