@@ -277,7 +277,7 @@ class TTLController(Controller):
 
         # 5 trials each at each force level (in listed order)
         for force, dur in zip(force_levels, durations):
-            trial_sequence.extend([(force, dur)] * 5)
+            trial_sequence.extend([(force, dur)] * 3)
         force_sequence = [f for f, _ in trial_sequence]
 
         # Create pulse count to force / duration mappings
