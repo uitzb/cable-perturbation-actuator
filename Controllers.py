@@ -55,7 +55,8 @@ class Controller:
 
 class TTLController(Controller):
     def __init__(self, actuator: SpringActuator_moteus, with_keyboard: bool = True, 
-                 protocol_type: str = None, bodyweight_kg: float = None, protocol_seed: int = None):
+                 protocol_type: str = None, bodyweight_kg: float = None, protocol_seed: int = None,
+                 protocol_file: str = None, block: int = None):
         """
         Initialize TTL Controller.
         
@@ -66,11 +67,16 @@ class TTLController(Controller):
         with_keyboard : bool
             Enable keyboard input thread (default: True)
         protocol_type : str, optional
-            Force protocol type: 'training', 'real_trial', or None for test mode
+            Force protocol type: 'training', 'real_trial', 'study', or None for test mode
         bodyweight_kg : float, optional
             Participant bodyweight in kg (required if protocol_type is specified)
         protocol_seed : int, optional
             Random seed for real_trial protocol reproducibility
+        protocol_file : str, optional
+            Trial-order spreadsheet (Excel XML) for the study protocol
+            (default: self.study_protocol_file)
+        block : int, optional
+            Block number to run for the study protocol (1-based, required for 'study')
         """
         super().__init__(actuator, with_keyboard=with_keyboard)
         self.cam_control_filter = filters.Butterworth(N=2, Wn=98, fs=actuator.config.control_loop_freq)
@@ -118,7 +124,23 @@ class TTLController(Controller):
             (0.06, 3),
             (0.07, 0.15),
         ]
-        self.pulse_duration_map = {}  # pulse count -> ramp duration (s); missing pulses use _torque_ramp_duration
+        # Study protocol: trial order comes from the shared trial spreadsheet (Excel XML).
+        # Each "Condition" label maps to (fraction of bodyweight, ramp duration in seconds).
+        # Blocks are split at the breaks (skipped Trial Numbers) in the file.
+        self.study_protocol_file = "protocols/ObjectData.xml"  # Default; override with --protocol_file
+        self.study_condition_levels = {
+            "CONTROL": (0.0,   3),   # No perturbation
+            "UP1":     (0.015, 3),
+            "UP2":     (0.025, 3),
+            "UP3":     (0.035, 3),
+            "UP4":     (0.045, 3),
+            "UP5":     (0.055, 3),
+            "DOWN2":   (0.055, 0.15),
+        }
+        self.study_ignored_conditions = {"MVC"}  # Rows with these labels are dropped (not run)
+
+        self.pulse_duration_map = {}  # pulse count -> ramp duration (s); missing pulses use _default_torque_ramp_duration
+        self.bodyweight_N = None
 
         # Pulse count to force mapping - protocol-based or test mode
         if protocol_type is not None:
@@ -129,7 +151,9 @@ class TTLController(Controller):
                 protocol_type=protocol_type,
                 bodyweight_kg=bodyweight_kg,
                 save_dir="force_maps",
-                seed=protocol_seed
+                seed=protocol_seed,
+                protocol_file=protocol_file,
+                block=block
             )
             self.bodyweight_N = bodyweight_kg * 9.81
             print(f"\nProtocol loaded: {protocol_type}")
@@ -156,21 +180,26 @@ class TTLController(Controller):
             self.force_map_file = None
 
     def _generate_protocol(self, protocol_type: str, bodyweight_kg: float, 
-                          save_dir: str, seed: int = None) -> tuple[dict, dict, str]:
+                          save_dir: str, seed: int = None, protocol_file: str = None,
+                          block: int = None) -> tuple[dict, dict, str]:
         """
         Generate force protocol based on protocol type.
-        
+
         Parameters:
         -----------
         protocol_type : str
-            'training' or 'real_trial'
+            'training', 'real_trial' or 'study'
         bodyweight_kg : float
             Participant's body weight in kilograms
         save_dir : str
             Directory to save the force map JSON file
         seed : int, optional
             Random seed for reproducible randomization (real_trial protocol only)
-            
+        protocol_file : str, optional
+            Trial-order spreadsheet (study protocol only)
+        block : int, optional
+            Block number to run, 1-based (study protocol only)
+
         Returns:
         --------
         force_map : dict
@@ -184,13 +213,17 @@ class TTLController(Controller):
             force_map, duration_map, metadata = self._generate_training_protocol(bodyweight_kg)
         elif protocol_type == 'real_trial':
             force_map, duration_map, metadata = self._generate_real_trial_protocol(bodyweight_kg, seed)
+        elif protocol_type == 'study':
+            force_map, duration_map, metadata = self._generate_study_protocol(
+                bodyweight_kg, protocol_file or self.study_protocol_file, block)
         else:
-            raise ValueError(f"Invalid protocol_type: {protocol_type}. Must be 'training' or 'real_trial'")
-        
+            raise ValueError(f"Invalid protocol_type: {protocol_type}. Must be 'training', 'real_trial' or 'study'")
+
         # Save to JSON with metadata
         os.makedirs(save_dir, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filepath = os.path.join(save_dir, f"force_map_{protocol_type}_{timestamp}.json")
+        name = f"{protocol_type}_block{block}" if protocol_type == 'study' else protocol_type
+        filepath = os.path.join(save_dir, f"force_map_{name}_{timestamp}.json")
         
         save_data = {
             "metadata": metadata,
@@ -337,6 +370,111 @@ class TTLController(Controller):
             "total_trials": len(force_sequence),
             "seed": seed,
             "randomization_order": [int(i+1) for i, f in enumerate(force_sequence) if f > 0],
+            "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+            "datetime": datetime.now().isoformat()
+        }
+
+        return force_map, duration_map, metadata
+
+    @staticmethod
+    def _load_study_trials(filepath: str) -> list[tuple[int, str]]:
+        """
+        Read (Trial Number, Condition) for every data row of an Excel XML
+        spreadsheet (the trial file shared with the other systems), in file order.
+        Other columns (settings for the other robot / digital channels) are ignored.
+        """
+        import xml.etree.ElementTree as ET
+
+        if not os.path.isfile(filepath):
+            raise FileNotFoundError(f"Study protocol file not found: {filepath}")
+
+        ss = "urn:schemas-microsoft-com:office:spreadsheet"
+        ns = {"ss": ss}
+
+        def row_values(row):
+            values = []
+            for cell in row.findall("ss:Cell", ns):
+                index = cell.get(f"{{{ss}}}Index")  # Sparse cells skip columns
+                if index is not None:
+                    values.extend([""] * (int(index) - 1 - len(values)))
+                data = cell.find("ss:Data", ns)
+                values.append((data.text or "").strip() if data is not None else "")
+            return values
+
+        rows = [row_values(r) for r in ET.parse(filepath).getroot().iter(f"{{{ss}}}Row")]
+
+        header = next((r for r in rows if "Trial Number" in r and "Condition" in r), None)
+        if header is None:
+            raise ValueError(f"No header row with 'Trial Number' and 'Condition' found in {filepath}")
+        num_col, cond_col = header.index("Trial Number"), header.index("Condition")
+
+        trials = []
+        for r in rows:
+            if not r or r[0] != "Data":
+                continue
+            trials.append((int(float(r[num_col])), r[cond_col].strip().upper()))
+        if not trials:
+            raise ValueError(f"No trial rows found in {filepath}")
+        return trials
+
+    def _split_study_blocks(self, trials: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+        """
+        Split trials into blocks wherever the Trial Number skips (a break),
+        then drop ignored conditions and any block left empty.
+        """
+        blocks = [[trials[0]]]
+        for prev, cur in zip(trials, trials[1:]):
+            if cur[0] != prev[0] + 1:
+                blocks.append([])
+            blocks[-1].append(cur)
+        blocks = [[t for t in b if t[1] not in self.study_ignored_conditions] for b in blocks]
+        return [b for b in blocks if b]
+
+    def _generate_study_protocol(self, bodyweight_kg: float, protocol_file: str,
+                                 block: int) -> tuple[dict, dict, dict]:
+        """
+        Generate the study protocol force map for one block of the trial file.
+
+        Pulse 1 (first trial-start TTL after launch) maps to the block's first trial,
+        so restart the program at the start of each block.
+        """
+        trials = self._load_study_trials(protocol_file)
+
+        # Fail on unknown labels anywhere in the file, not just this block
+        unknown = sorted({c for _, c in trials} - set(self.study_condition_levels) - self.study_ignored_conditions)
+        if unknown:
+            raise ValueError(f"Unknown condition label(s) in {protocol_file}: {unknown}. "
+                             f"Add them to study_condition_levels or study_ignored_conditions.")
+
+        blocks = self._split_study_blocks(trials)
+        if block is None or not 1 <= block <= len(blocks):
+            raise ValueError(f"block must be between 1 and {len(blocks)} for {protocol_file} (got {block})")
+        block_trials = blocks[block - 1]
+
+        bodyweight_N = bodyweight_kg * 9.81
+        force_map, duration_map = {}, {}
+        for pulse, (_, condition) in enumerate(block_trials, start=1):
+            pct, dur = self.study_condition_levels[condition]
+            force_map[pulse] = float(bodyweight_N * pct)
+            duration_map[pulse] = float(dur)
+
+        conditions = [c for _, c in block_trials]
+        print(f"Study block {block} of {len(blocks)}: {len(block_trials)} trials "
+              f"(file trial numbers {block_trials[0][0]}-{block_trials[-1][0]})")
+        print(f"First trials: {', '.join(conditions[:5])}")
+
+        metadata = {
+            "protocol_type": "study",
+            "protocol_file": os.path.abspath(protocol_file),
+            "block": block,
+            "num_blocks": len(blocks),
+            "bodyweight_kg": bodyweight_kg,
+            "bodyweight_N": bodyweight_N,
+            "condition_levels": {k: list(v) for k, v in self.study_condition_levels.items()},
+            "ignored_conditions": sorted(self.study_ignored_conditions),
+            "file_trial_numbers": [n for n, _ in block_trials],
+            "conditions": conditions,
+            "total_trials": len(block_trials),
             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
             "datetime": datetime.now().isoformat()
         }

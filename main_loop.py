@@ -20,6 +20,8 @@ USAGE:
 2. Run with experimental protocol:
    python main_loop.py --protocol training --bodyweight_kg 70
    python main_loop.py --protocol real_trial --bodyweight_kg 65 --seed 42
+   python main_loop.py --protocol study --block 1 --bodyweight_kg 70
+   (restart the program at the start of each study block)
 
 3. Run in test mode (sample force map):
    python main_loop.py
@@ -29,10 +31,12 @@ USAGE:
 
 COMMAND-LINE ARGUMENTS:
 -----------------------
---protocol {training,real_trial}  Protocol type for force perturbations
+--protocol {training,real_trial,study}  Protocol type for force perturbations
 --bodyweight_kg WEIGHT               Participant bodyweight in kg
 --bodyweight_lbs WEIGHT           Participant bodyweight in lbs (alternative to --bodyweight_kg)
 --seed SEED                       Random seed for real_trial protocol (optional)
+--block N                         Block to run for the study protocol (required for study)
+--protocol_file PATH              Trial spreadsheet for the study protocol (optional, overrides default)
 --datafile NAME                   Data file name (default: test0)
 """
 
@@ -44,7 +48,8 @@ import threading
 import asyncio
 import argparse
 
-async def main(protocol_type=None, bodyweight_kg=None, protocol_seed=None, datafile_name="test0"):
+async def main(protocol_type=None, bodyweight_kg=None, protocol_seed=None, datafile_name="test0",
+               protocol_file=None, block=None):
     daq_channel = "Dev1/port0/line0"
     counter_channel = "Dev1/port0/line3"  # Counter channel for pulse counting
     actuator = await ACTUATOR.connect_to_actuator(dataFile_name=datafile_name,
@@ -54,13 +59,20 @@ async def main(protocol_type=None, bodyweight_kg=None, protocol_seed=None, dataf
     await actuator.initial_calibration()
     print('Start!')
 
-    actuator_controller = Controllers.TTLController(
-        actuator, 
-        with_keyboard=True,
-        protocol_type=protocol_type,
-        bodyweight_kg=bodyweight_kg,
-        protocol_seed=protocol_seed
-    )
+    try:
+        actuator_controller = Controllers.TTLController(
+            actuator,
+            with_keyboard=True,
+            protocol_type=protocol_type,
+            bodyweight_kg=bodyweight_kg,
+            protocol_seed=protocol_seed,
+            protocol_file=protocol_file,
+            block=block
+        )
+    except Exception:
+        # Protocol setup failed (e.g. bad file or block): release the actuator before exiting
+        await actuator.close()
+        raise
 
     actuator_controller.angle_setpoint_value = 45  # Default setpoint value (can be changed via keyboard commands)
     actuator_controller.setpoint_type = Controllers.SetpointType.CAM_ANGLE  # Default control mode (can be changed via keyboard commands)
@@ -146,14 +158,21 @@ Examples:
     
   Real trial protocol for 65kg participant with seed:
     python main_loop.py --protocol real_trial --bodyweight_kg 65 --seed 42
-    
+
+  Study protocol, block 2 (default trial file, or pass --protocol_file):
+    python main_loop.py --protocol study --block 2 --bodyweight_kg 70
+
   Test mode (no protocol):
     python main_loop.py
         """
     )
     
-    parser.add_argument('--protocol', type=str, choices=['training', 'real_trial'],
-                       help='Protocol type: training (40 trials) or real_trial (50 trials)')
+    parser.add_argument('--protocol', type=str, choices=['training', 'real_trial', 'study'],
+                       help='Protocol type: training, real_trial (random pilot) or study (trial file, one block per run)')
+    parser.add_argument('--block', type=int, default=None,
+                       help='Block number to run for the study protocol (1, 2, 3, ...)')
+    parser.add_argument('--protocol_file', type=str, default=None,
+                       help='Trial spreadsheet (Excel XML) for the study protocol (default set in Controllers.py)')
     parser.add_argument('--bodyweight_kg', type=float,
                        help='Participant bodyweight in kilograms')
     parser.add_argument('--bodyweight_lbs', type=float, dest='bodyweight_lbs',
@@ -180,13 +199,19 @@ Examples:
     # Validate that bodyweight is provided if protocol is specified
     if args.protocol is not None and bodyweight_kg is None:
         parser.error("--bodyweight_kg or --bodyweight_lbs is required when --protocol is specified")
-    
+    if args.protocol == 'study' and args.block is None:
+        parser.error("--block is required when --protocol study is specified")
+    if args.protocol != 'study' and (args.block is not None or args.protocol_file is not None):
+        parser.error("--block and --protocol_file are only used with --protocol study")
+
     try:
         asyncio.run(main(
             protocol_type=args.protocol,
             bodyweight_kg=bodyweight_kg,
             protocol_seed=args.seed,
-            datafile_name=args.datafile
+            datafile_name=args.datafile,
+            protocol_file=args.protocol_file,
+            block=args.block
         ))
     except KeyboardInterrupt:
         print("Program interrupted.")
