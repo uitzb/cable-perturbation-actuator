@@ -112,11 +112,12 @@ class TTLController(Controller):
         # Each entry gets `trials_per_level` trials. To run the same force at two
         # durations, list it twice, e.g. (0.04, 3) and (0.04, 0.15).
         self.training_force_levels = [
-            (0.02, 3),
-            (0.04, 3),
-            (0.06, 3),
-            (0.08, 3),
-            (0.10, 3),
+            (0.015, 3),
+            (0.025, 3),
+            (0.035, 3),
+            (0.045, 3),
+            (0.055, 3),
+            (0.055, 0.15),
         ]
         self.real_trial_force_levels = [
             (0.02, 3),
